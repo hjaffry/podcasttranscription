@@ -1,0 +1,129 @@
+# youtube_transcript_paragraphs.py
+# Fixed for 2026 v1.2.4: Correct iteration over FetchedTranscript (iterable, no .segments)
+# Usage: python youtube_transcript_paragraphs.py "https://www.youtube.com/watch?v=jmMqKGCzh8A"
+
+from youtube_transcript_api import YouTubeTranscriptApi
+import re
+import sys
+import urllib.parse  # Built-in: For extracting ID from URL
+import argparse  # Built-in: For easy command-line args
+
+def extract_video_id(url_or_id):
+    """Extract Video ID from full URL or return as-is if it's already an ID"""
+    if 'youtube.com' in url_or_id or 'youtu.be' in url_or_id:
+        # Parse URL and grab 'v=' param
+        parsed = urllib.parse.urlparse(url_or_id)
+        if parsed.query:
+            return urllib.parse.parse_qs(parsed.query)['v'][0]
+        # For youtu.be short links
+        return urllib.parse.urlparse(url_or_id).path[1:]
+    return url_or_id  # Already an ID
+
+def get_transcript(video_id):
+    """Fetch transcript from YouTube video ID (correct 2026 API: iterate over FetchedTranscript)"""
+    ytt_api = YouTubeTranscriptApi()
+    try:
+        # Primary: Direct fetch (prefers manual, falls back to auto-generated)
+        fetched = ytt_api.fetch(video_id, languages=["en"])
+        full_text = " ".join(snippet.text for snippet in fetched)
+        return full_text
+    except Exception as e:
+        print(f"Error with primary fetch: {e}")
+        print("Tip: Video might not have captions or YouTube is blocking. Trying list & generated...")
+        try:
+            # Fallback: List available, find generated English transcript
+            transcript_list = ytt_api.list(video_id)
+            transcript = transcript_list.find_generated_transcript(["en"])
+            fetched = transcript.fetch()
+            full_text = " ".join(snippet.text for snippet in fetched)
+            return full_text
+        except Exception as e2:
+            try:
+                # Fallback 2: Find any English transcript
+                transcript_list = ytt_api.list(video_id)
+                transcript = transcript_list.find_transcript(["en"])
+                fetched = transcript.fetch()
+                full_text = " ".join(snippet.text for snippet in fetched)
+                return full_text
+            except Exception as e3:
+                print(f"All methods failed: {e3}")
+                print("This video may lack accessible captions. Switch to Whisper for audio-based transcription.")
+                sys.exit(1)
+
+def organize_into_paragraphs(text, sentences_per_para=5, max_words_per_para=150):
+    """Enhanced: Robust sentence splitting + word-count fallback for YouTube transcripts"""
+    # Step 1: Clean up raw text (strip extra spaces, normalize punctuation)
+    text = re.sub(r'\s+', ' ', text)  # Collapse multiple spaces
+    text = re.sub(r'([.!?])\s*([A-Z])', r'\1 \2', text)  # Ensure space after sentence end before capital
+
+    # Step 2: Split into sentences (improved regex for abbreviations & edge cases)
+    sentences = re.split(r'(?<!\w\.\w.)(?<![A-Z][a-z]\.)(?<=\.|\?|\!)\s', text)
+    sentences = [s.strip() for s in sentences if s.strip() and len(s.strip()) > 10]  # Skip junk/short bits
+
+    # If sentences are too few (e.g., one lump), fallback: Split by word count + logical breaks
+    if len(sentences) < 3:
+        print("Raw text is too lumped—falling back to word-based paragraphs.")
+        words = text.split()
+        sentences = [' '.join(words[i:i+20]) for i in range(0, len(words), 20)]  # ~20 words per "sentence"
+
+    paragraphs = []
+    current_para_words = 0
+    current_para = []
+
+    for sentence in sentences:
+        sent_words = len(sentence.split())
+        if current_para_words + sent_words > max_words_per_para and current_para:
+            # End current para if too long
+            para = ' '.join(current_para)
+            paragraphs.append(para)
+            current_para = []
+            current_para_words = 0
+        
+        current_para.append(sentence)
+        current_para_words += sent_words
+
+    # Add the last para
+    if current_para:
+        paragraphs.append(' '.join(current_para))
+
+    # Fallback: If still one para, force split every N words
+    if len(paragraphs) == 1 and len(paragraphs[0].split()) > max_words_per_para * 2:
+        words = paragraphs[0].split()
+        paragraphs = [' '.join(words[i:i+max_words_per_para]) for i in range(0, len(words), max_words_per_para)]
+
+    return paragraphs
+
+# ────────────────────────────────────────────────
+# Main Usage with Args
+# ────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Transcribe YouTube video to paragraphed text")
+    parser.add_argument("url_or_id", nargs='?', default=None, help="YouTube URL or Video ID")
+    args = parser.parse_args()
+    
+    if not args.url_or_id:
+        # Interactive prompt if no arg given
+        args.url_or_id = input("Enter YouTube URL or Video ID: ").strip()
+    
+    video_id = extract_video_id(args.url_or_id)
+    print(f"Fetching transcript for Video ID: {video_id}")
+    
+    full_text = get_transcript(video_id)
+    print("Raw transcript fetched successfully!\n")
+
+    paragraphs = organize_into_paragraphs(full_text)
+    
+    print("Organized into Paragraphs:\n")
+    for idx, para in enumerate(paragraphs, 1):
+        print(f"Paragraph {idx}:")
+        print(para)
+        print()  # Empty line for readability
+
+    # Save to file (with video ID in filename)
+    filename = f"transcript_{video_id}_paragraphs.txt"
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write("\n\n---\n\n".join(paragraphs))
+    print(f"Saved to '{filename}' in the current folder!")
+
+    print(f"Total words: {len(full_text.split())}")
